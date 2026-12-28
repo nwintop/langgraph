@@ -157,9 +157,10 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
         __next_tick__: bool = False,  # noop in async (always True)
         **kwargs: P.kwargs,
     ) -> asyncio.Future[T]:
-        coro = cast(Coroutine[None, None, T], fn(*args, **kwargs))
         if self.semaphore:
-            coro = gated(self.semaphore, coro)
+            coro = gated(self.semaphore, fn, *args, **kwargs)
+        else:
+            coro = cast(Coroutine[None, None, T], fn(*args, **kwargs))
         task = run_coroutine_threadsafe(
             coro,
             self.loop,
@@ -221,10 +222,20 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
                     pass
 
 
-async def gated(semaphore: asyncio.Semaphore, coro: Coroutine[None, None, T]) -> T:
-    """A coroutine that waits for a semaphore before running another coroutine."""
+async def gated(
+    semaphore: asyncio.Semaphore,
+    fn: Callable[P, Awaitable[T]],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> T:
+    """Wait for a semaphore before calling and awaiting an async function.
+
+    `fn` is called only once the semaphore is acquired, so that a task cancelled
+    while queued doesn't leave behind a coroutine that was never awaited.
+    """
     async with semaphore:
-        return await coro
+        return await fn(*args, **kwargs)
 
 
 def next_tick(fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:

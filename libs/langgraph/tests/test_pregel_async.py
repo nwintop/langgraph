@@ -7,6 +7,7 @@ import operator
 import random
 import threading
 import uuid
+import warnings
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from time import perf_counter
@@ -3646,6 +3647,41 @@ graph TD;
 
     assert await graph.ainvoke(["0"], thread1) == ["0", "1"]
     assert await graph.ainvoke(None, thread1) == ["0", "1", *range(100), "3"]
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2, 8])
+async def test_max_concurrency_cancelled_queued_tasks_are_not_leaked(
+    max_concurrency: int,
+) -> None:
+    """Tasks cancelled while queued for a slot leave no un-awaited coroutine."""
+
+    async def worker(state: dict) -> dict:
+        if state["i"] == 0:
+            raise ValueError("stop")
+        await asyncio.Event().wait()
+        return {}
+
+    class State(TypedDict):
+        n: int
+
+    builder = StateGraph(State)
+    builder.add_node("worker", worker)
+    builder.add_conditional_edges(
+        START, lambda state: [Send("worker", {"i": i}) for i in range(state["n"])]
+    )
+    graph = builder.compile()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(ValueError, match="stop"):
+            await asyncio.wait_for(
+                graph.ainvoke({"n": 8}, {"max_concurrency": max_concurrency}),
+                timeout=5,
+            )
+        await asyncio.sleep(0)
+        gc.collect()
+
+    assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
 
 
 @pytest.mark.parametrize(
