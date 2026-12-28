@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import gc
+import threading
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from contextvars import copy_context
 from types import TracebackType
 from typing import (
@@ -15,7 +17,7 @@ from typing import (
 )
 
 from langchain_core.runnables import RunnableConfig
-from langchain_core.runnables.config import get_executor_for_config
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 from typing_extensions import ParamSpec
 
 from langgraph._internal._future import run_coroutine_threadsafe
@@ -45,17 +47,34 @@ SKIP_RERAISE_SET: weakref.WeakSet[concurrent.futures.Future | asyncio.Future] = 
 )
 
 
+_gc_state = threading.local()
+
+
+def _track_gc(phase: str, info: dict[str, int]) -> None:
+    _gc_state.collecting = phase == "start"
+
+
+# The garbage collector runs these on the thread it collects on.
+gc.callbacks.append(_track_gc)
+
+
 class BackgroundExecutor(AbstractContextManager):
     """A context manager that runs sync tasks in the background.
     Uses a thread pool executor to delegate tasks to separate threads.
     On exit,
     - cancels any (not yet started) tasks with `__cancel_on_exit__=True`
     - waits for all tasks to finish
-    - re-raises the first exception from tasks with `__reraise_on_exit__=True`"""
+    - re-raises the first exception from tasks with `__reraise_on_exit__=True`
+
+    If the garbage collector is what triggers the exit, by closing an abandoned
+    `stream()` generator, tasks are left to finish on their own. The collector can
+    run on any thread at any point, including on one of these tasks or while
+    holding a lock that they need, so waiting there can deadlock."""
 
     def __init__(self, config: RunnableConfig) -> None:
-        self.stack = ExitStack()
-        self.executor = self.stack.enter_context(get_executor_for_config(config))
+        self.executor = ContextThreadPoolExecutor(
+            max_workers=config.get("max_concurrency")
+        )
         # mapping of Future to (__cancel_on_exit__, __reraise_on_exit__) flags
         self.tasks: dict[concurrent.futures.Future, tuple[bool, bool]] = {}
 
@@ -95,6 +114,21 @@ class BackgroundExecutor(AbstractContextManager):
         else:
             self.tasks.pop(task)
 
+    def _shutdown_when_done(
+        self, task: concurrent.futures.Future | None = None
+    ) -> None:
+        """Shut down the executor after the last task, without waiting for it.
+
+        Tasks that are still running can submit more tasks."""
+        for task in self.tasks.copy():
+            if not task.done():
+                task.add_done_callback(self._shutdown_when_done)
+                return
+        # `shutdown` takes a lock that this thread may hold if it is collecting.
+        # An idle executor's threads exit anyway when it is collected.
+        if not getattr(_gc_state, "collecting", False):
+            self.executor.shutdown(wait=False)
+
     def __enter__(self) -> Submit:
         return self.submit
 
@@ -110,11 +144,14 @@ class BackgroundExecutor(AbstractContextManager):
         for task, (cancel, _) in tasks.items():
             if cancel:
                 task.cancel()
+        if getattr(_gc_state, "collecting", False):
+            self._shutdown_when_done()
+            return
         # wait for all tasks to finish
         if pending := {t for t in tasks if not t.done()}:
             concurrent.futures.wait(pending)
         # shutdown the executor
-        self.stack.__exit__(exc_type, exc_value, traceback)
+        self.executor.shutdown(wait=True)
         # if there's already an exception being raised, don't raise another one
         if exc_type is None:
             # re-raise the first exception that occurred in a task
